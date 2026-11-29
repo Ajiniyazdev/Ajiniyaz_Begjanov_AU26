@@ -1,0 +1,244 @@
+SQL_DCL_Ajiniyaz_Begjanov_HW_Task4.txt
+Homework "Creating and managing roles" - Task 4: theory questions with dvd_rental examples
+Author: Ajiniyaz Begjanov
+DBMS: PostgreSQL (examples were run on PostgreSQL 16)
+
+Roles used below were created in Tasks 2-3 (rentaluser, group rental, client_patricia_johnson).
+Extra demo roles (dcl_marketing, dcl_viewer, dcl_app_proxy) exist only for this file and are dropped afterwards.
+
+
+======================================================================
+1. How can access to certain COLUMNS of a table be restricted?
+======================================================================
+
+Short answer
+  PostgreSQL privileges can be granted not only on a whole table but on a LIST OF COLUMNS:
+      GRANT SELECT (col1, col2) ON table TO role;
+  A role may then read, filter or sort by only those columns. Alternatives: a VIEW that exposes
+  only the allowed (or masked) columns, and REVOKE of the table-level privilege.
+  (Row-level security restricts ROWS, not columns, so it does not solve this problem.)
+
+Example A: column-level GRANT on dvd_rental.customer
+  The marketing analyst may see who the customers are, but must not see their e-mail addresses.
+
+    CREATE ROLE dcl_marketing LOGIN PASSWORD 'marketing_pw';
+    GRANT USAGE ON SCHEMA public TO dcl_marketing;
+    GRANT SELECT (customer_id, first_name, last_name, active) ON public.customer TO dcl_marketing;
+
+  Allowed (as dcl_marketing):
+    SELECT customer_id, first_name, last_name FROM public.customer WHERE customer_id BETWEEN 2 AND 4 ORDER BY customer_id;
+
+     customer_id | first_name | last_name
+    -------------+------------+-----------
+               2 | PATRICIA   | JOHNSON
+               3 | LINDA      | WILLIAMS
+               4 | BARBARA    | JONES
+
+  Denied (as dcl_marketing) - each statement fails with the same error:
+    SELECT email FROM public.customer;
+    SELECT * FROM public.customer;                                   -- * includes email, so it fails too
+    SELECT first_name FROM public.customer WHERE email LIKE '%@%';   -- even filtering by the column is a read
+    ERROR:  permission denied for table customer
+
+  The catalog shows exactly which columns are open:
+    SELECT table_name, column_name, privilege_type
+    FROM   information_schema.column_privileges
+    WHERE  grantee = 'dcl_marketing' AND table_schema = 'public' ORDER BY column_name;
+
+     table_name | column_name | privilege_type
+    ------------+-------------+----------------
+     customer   | active      | SELECT
+     customer   | customer_id | SELECT
+     customer   | first_name  | SELECT
+     customer   | last_name   | SELECT
+
+  Practical remark: applications must list columns explicitly. "SELECT *" stops working for such a
+  role, which is a good thing: a new sensitive column added later is not exposed by accident.
+  Column privileges also exist for INSERT, UPDATE and REFERENCES, e.g.
+  GRANT UPDATE (active) ON public.customer TO support_role lets support (de)activate customers
+  but not change names or e-mails.
+
+Example B: a view with a masked column (when the column must be visible only partly)
+    CREATE VIEW public.customer_contact_safe AS
+    SELECT customer_id, first_name, last_name,
+           regexp_replace(email, '^[^@]+', '***') AS email_masked
+    FROM   public.customer;
+
+    CREATE ROLE dcl_viewer;
+    GRANT USAGE  ON SCHEMA public TO dcl_viewer;
+    GRANT SELECT ON public.customer_contact_safe TO dcl_viewer;     -- no privilege on the table itself
+
+  As dcl_viewer:
+    SELECT * FROM public.customer_contact_safe WHERE customer_id BETWEEN 2 AND 4 ORDER BY customer_id;
+
+     customer_id | first_name | last_name |      email_masked
+    -------------+------------+-----------+------------------------
+               2 | PATRICIA   | JOHNSON   | ***@sakilacustomer.org
+               3 | LINDA      | WILLIAMS  | ***@sakilacustomer.org
+               4 | BARBARA    | JONES     | ***@sakilacustomer.org
+
+    SELECT email FROM public.customer;
+    ERROR:  permission denied for table customer
+
+  A view runs with the privileges of its OWNER, so the viewer needs no rights on the base table.
+  Caution: such a view also bypasses row-level security of the base table (the owner is exempt).
+  From PostgreSQL 15 the option  WITH (security_invoker = true)  makes the view use the caller's
+  rights instead.
+
+Real scenario
+  A bank/retail company keeps customers in one table. Marketing needs names and activity status
+  for segmentation, call-center operators need a masked e-mail to confirm identity, only the CRM
+  service account sees the full row. Three roles, three grants, one table - no copies of the data.
+
+
+======================================================================
+2. Identification vs. authentication
+======================================================================
+
+  Identification  = the user CLAIMS who he is ("I am client_patricia_johnson").
+                    It answers "who are you?" and proves nothing by itself: anyone can type a name.
+  Authentication  = the system VERIFIES the claim with a secret or a credential: a password
+                    (checked against its SCRAM hash), a client certificate, a Kerberos ticket, a token.
+                    It answers "is it really you?".
+  Authorization   = what the verified user may do (GRANT/REVOKE, row-level security). It comes AFTER
+                    authentication; the three steps are different.
+
+Example in dvd_rental (real logins on the test server)
+  1) Identification - the user name is given when connecting:
+         psql -h localhost -U client_patricia_johnson -d dvd_rental
+  2) Authentication - the server asks for the password and checks it. With a wrong password:
+         FATAL:  password authentication failed for user "client_patricia_johnson"
+     The user was identified (the name exists) but NOT authenticated, so no session is created
+     and no SQL can be executed.
+  3) Authentication succeeded -> authorization decides the rest:
+         SELECT count(*) FROM rental;     -> 54      (row-level security: only his own rentals)
+         SELECT count(*) FROM customer;   -> ERROR:  permission denied for table customer
+
+  The two moments are configured in different places: authentication in pg_hba.conf
+  (which method for which user / database / address) and the stored password hash; authorization
+  in GRANT/REVOKE/policies inside the database.
+
+Real scenario
+  Employees of a company share one login "report_user" with a password written in a chat.
+  Identification is the same for everybody, so after an incident nobody can say who ran the query.
+  Personal logins (identification) plus a verified secret (authentication) make the audit trail
+  meaningful, and the permissions can still be given to a group role (authorization).
+
+
+======================================================================
+3. Recommended authentication protocols / methods for PostgreSQL
+======================================================================
+
+  The method is chosen per connection rule in pg_hba.conf (first matching line wins):
+
+      # TYPE    DATABASE   USER        ADDRESS         METHOD
+      hostssl   dvd_rental  all        10.0.0.0/24     scram-sha-256      # passwords, encrypted channel
+      hostssl   dvd_rental  etl_svc     10.0.1.0/24     cert               # service account: client certificate
+      host      all         all         10.0.2.0/24     gss  include_realm=0 krb_realm=BANK.LOCAL   # Kerberos / AD SSO
+      local     all         postgres                    peer               # OS user = DB user on the server itself
+
+  Recommended
+   - scram-sha-256: the standard password method. The password is never sent in clear text and the
+     server stores a salted, iterated hash (verifiable here: pg_authid.rolpassword starts with
+     'SCRAM-SHA-256$...'). It is the default of password_encryption since PostgreSQL 14.
+         SHOW password_encryption;      -> scram-sha-256
+   - TLS (hostssl, ssl = on, TLS 1.2+) for every connection that leaves the server: authentication
+     protects the login, TLS protects the data and the session.
+   - cert (client certificates, mutual TLS) for applications and service accounts: no password to leak.
+   - gss / sspi (Kerberos / Active Directory single sign-on) for people in a corporate domain:
+     central user management, central password policy and instant account disabling.
+   - ldap only through LDAPS/StartTLS (a simple bind sends the password to the LDAP server) and
+     only when Kerberos is not available; pam / radius when MFA is required by the company.
+   - peer for local administration over a Unix socket.
+   - oauth (new in PostgreSQL 18): OAuth 2.0 bearer tokens from a corporate identity provider.
+
+  Not recommended
+   - trust: lets anyone in without a password. Acceptable only for a locked local test server.
+   - password: sends the password in clear text.
+   - md5: weak hash scheme; PostgreSQL 18 officially deprecates MD5 passwords ("support for MD5
+     passwords will be removed in a future major version release", with warnings from CREATE/ALTER ROLE).
+     Migrate with:  SET password_encryption = 'scram-sha-256'; ALTER ROLE name PASSWORD '...';
+     and then change the pg_hba.conf method from md5 to scram-sha-256.
+   - host (without ssl) over untrusted networks and "0.0.0.0/0" address ranges.
+
+  Check on the test server (pg_hba.conf as the server really uses it):
+      SELECT line_number, type, database, user_name, address, auth_method FROM pg_hba_file_rules;
+      -> local ... peer;  host 127.0.0.1/32 ... scram-sha-256;  host ::1/128 ... scram-sha-256
+
+Real scenario
+  A data warehouse is reachable from analysts' laptops and from an Airflow server. Analysts log in
+  through Kerberos/AD (gss) so that leaving employees lose access with their AD account; Airflow
+  connects with a client certificate (cert); everything is "hostssl"; the old md5 line is replaced
+  with scram-sha-256 before upgrading to PostgreSQL 18.
+
+
+======================================================================
+4. "Proxy authentication" in PostgreSQL: what it is, what for, and why it simplifies RBAC
+======================================================================
+
+What it is
+  Proxy authentication is the pattern in which a trusted intermediary (application server,
+  connection pooler, BI tool) authenticates itself once and then works on behalf of the end user.
+  Honest remark: "proxy authentication" is a term from Oracle ("ALTER USER ... GRANT CONNECT THROUGH");
+  PostgreSQL has NO feature with that name. The same idea is built from standard PostgreSQL parts:
+    1. a technical login role of the application (it authenticates: password / certificate);
+    2. membership of that role in the user (client) roles with the right to SET ROLE;
+    3. the application executes  SET ROLE <end user>  after connecting. From that moment all
+       privilege checks AND row-level security policies use the end user (current_user), while
+       session_user still shows who really logged in.
+  (Related, but different: pg_ident.conf "user name maps" translate an external identity, e.g. a
+  certificate CN or a Kerberos principal, into a database role during login.)
+
+Example in dvd_rental
+    CREATE ROLE dcl_app_proxy LOGIN PASSWORD 'proxy_pw' NOINHERIT;   -- NOINHERIT: no own data access
+    GRANT CONNECT ON DATABASE dvd_rental TO dcl_app_proxy;
+    GRANT USAGE   ON SCHEMA public       TO dcl_app_proxy;
+    GRANT client_patricia_johnson TO dcl_app_proxy;                        -- allowed to act as this client
+    -- PostgreSQL 16+: GRANT client_patricia_johnson TO dcl_app_proxy WITH INHERIT FALSE, SET TRUE;
+
+  The application logs in as dcl_app_proxy (real login):
+    SELECT session_user, current_user;
+     session_user  | current_user
+    ---------------+---------------
+     dcl_app_proxy | dcl_app_proxy
+
+    SELECT count(*) FROM public.rental;
+    ERROR:  permission denied for table rental        -- the proxy itself sees no business data
+
+    SET ROLE client_patricia_johnson;                       -- the application "becomes" the customer
+    SELECT session_user, current_user,
+           (SELECT count(*) FROM public.rental)  AS rentals,
+           (SELECT count(*) FROM public.payment) AS payments;
+     session_user  |      current_user       | rentals | payments
+    ---------------+-------------------------+---------+----------
+     dcl_app_proxy | client_patricia_johnson |      54 |       54     -- only Patricia's rows (policies from Task 3)
+
+    RESET ROLE;
+    SET ROLE rentaluser;
+    ERROR:  permission denied to set role "rentaluser"     -- not granted to the proxy -> impossible
+    SET SESSION AUTHORIZATION client_patricia_johnson;
+    ERROR:  permission denied to set session authorization "client_patricia_johnson"   -- superuser-only
+
+What it is for
+  - A web/mobile application or a pooler (e.g. PgBouncer) keeps ONE small pool of connections instead
+    of thousands of passwords or connections, but the database still knows and enforces WHO is acting.
+  - The application never needs the customers' passwords; only the proxy login is a secret to protect.
+  - The audit log and permissions refer to real users (current_user) rather than to "app_user".
+
+Why it makes role-based access control easier
+  - Permissions are defined once, on roles (client_*, rental, ...); every request simply switches to the
+    right role instead of the application re-implementing "WHERE customer_id = ..." in each query.
+  - Row-level security policies (Task 3) use current_user, so the filter works automatically for every
+    query the application sends - a forgotten WHERE in the application code cannot leak other customers' rows.
+  - Onboarding/offboarding is a GRANT/REVOKE of role membership, not a change in the application.
+  - Least privilege stays intact: the proxy role is NOINHERIT and has no table privileges of its own,
+    and it can only switch to the roles that were explicitly granted to it.
+  Limits to be aware of: any SQL injection or code bug inside the proxy session can still run SET ROLE
+  to the granted roles; with a pooler use transaction-safe SET LOCAL ROLE / RESET ROLE (or "DISCARD ALL"
+  on connection release) so that a role does not leak into the next client's session.
+
+Real scenario
+  A customer portal for the DVD shop: thousands of customers, but the application server has one
+  database login. After a customer signs in on the web, the server opens a transaction, runs
+  "SET LOCAL ROLE client_<name>" and queries rental and payment. The database itself guarantees that
+  the customer sees only his own rentals and payments, even if the portal has a bug.

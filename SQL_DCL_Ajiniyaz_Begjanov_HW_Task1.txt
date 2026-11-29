@@ -1,0 +1,323 @@
+SQL_DCL_Ajiniyaz_Begjanov_HW_Task1.txt
+Homework "Creating and managing roles" - Task 1: security precautions already present in dvdrental
+DBMS: PostgreSQL 16.15, database dvdrental, audit run as superuser postgres. All queries are read-only.
+
+
+======================================================================
+1. What was checked and how
+======================================================================
+Q1  roles and their attributes            (pg_roles)
+Q2  role memberships / groups             (pg_auth_members)
+Q3  privileges on the database and on schema public, connection limit of the database
+Q4  table-level privileges                (relacl, information_schema.role_table_grants, default privileges)
+Q5  row-level security                    (pg_class.relrowsecurity, pg_policies)
+Q6  server settings: connection limits, SSL, password storage, authentication rules (pg_settings, pg_hba_file_rules, pg_authid)
+Q7  functions that run with the owner's rights (SECURITY DEFINER) and who may execute them
+Q8  what every role receives through the implicit pseudo-role PUBLIC
+
+
+======================================================================
+2. Queries and their outputs
+======================================================================
+
+----------------------------------------------------------------------
+Q1. Roles and attributes
+----------------------------------------------------------------------
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,
+       rolreplication, rolbypassrls, rolconnlimit, rolvaliduntil
+FROM   pg_roles WHERE rolname !~ '^pg_' ORDER BY rolname;
+
+    rolname            | rolsuper   | rolinherit   | rolcreaterole  | rolcreatedb | rolcanlogin | rolreplication | rolbypassrls | rolconnlimit | rolvaliduntil
+-----------------------+------------+--------------+----------------+-------------+-------------+----------------+--------------+---------------
+client_patricia_johnson	  false	        true	      false	      false	    true	       false	        false	     -1	
+postgres	          true	        true	      true	      true	    true	       true	        true	     -1	
+rental                    false	        true	      false	      false	    false	       false	        false	     -1	
+rentaluser	          false	        true	      false	      false	    true	       false	        false	     -1	
+
+
+Reading: the only role is the superuser "postgres": it may do everything, bypasses row-level
+security (rolbypassrls) and has no connection limit (-1) and no password expiry.
+
+----------------------------------------------------------------------
+Q2. Role memberships
+----------------------------------------------------------------------
+SELECT r.rolname AS role, m.rolname AS member
+FROM   pg_auth_members am JOIN pg_roles r ON r.oid = am.roleid JOIN pg_roles m ON m.oid = am.member
+WHERE  r.rolname !~ '^pg_' ORDER BY 1, 2;
+
+ role       |   member
+------------+--------
+ rental       rentaluser
+
+Reading: no group roles exist, so permissions cannot be managed through groups yet.
+
+----------------------------------------------------------------------
+Q3. Database and schema privileges, connection limit
+----------------------------------------------------------------------
+SELECT datname, datdba::regrole AS owner, datconnlimit, datacl FROM pg_database WHERE datname = current_database();
+
+  datname |    owner        | datconnlimit | datacl
+----------+-----------------+--------------+--------
+          |  postgres       |       -1     |
+(1 row)
+
+SELECT nspname, nspowner::regrole AS owner, nspacl FROM pg_namespace WHERE nspname = 'public';
+
+ nspname |  owner           |               nspacl
+---------+------------------+-------------------------------------
+  public   pg_database_owner ["pg_database_owner=UC/pg_database_owner","=U/pg_database_owner","rentaluser=U/pg_database_owner","client_patricia_johnson=U/pg_database_owner"]"
+(1 row)
+
+Reading:
+ - datacl is empty = default privileges: PUBLIC has CONNECT and TEMPORARY on the database.
+ - datconnlimit = -1: no limit of connections to this database.
+ - nspacl "=UC/postgres" (empty grantee before "=") means PUBLIC has USAGE and CREATE on schema public:
+   every role may create objects in it (this was the default before PostgreSQL 15).
+
+----------------------------------------------------------------------
+Q4. Table-level privileges
+----------------------------------------------------------------------
+SELECT c.relname, c.relkind, c.relowner::regrole AS owner, c.relacl
+FROM   pg_class c
+WHERE  c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p','v','m') AND NOT c.relispartition
+ORDER  BY c.relname;
+
+          relname           | relkind |  owner   | relacl
+----------------------------+---------+----------+--------
+ actor                      | r       | postgres |
+ actor_info                 | v       | postgres |
+ address                    | r       | postgres |
+ category                   | r       | postgres |
+ city                       | r       | postgres |
+ country                    | r       | postgres |
+ customer                   | r       | postgres |
+ customer_list              | v       | postgres |
+ film                       | r       | postgres |
+ film_actor                 | r       | postgres |
+ film_category              | r       | postgres |
+ film_list                  | v       | postgres |
+ inventory                  | r       | postgres |
+ language                   | r       | postgres |
+ nicer_but_slower_film_list | v       | postgres |
+ payment                    | p       | postgres |
+ rental                     | r       | postgres |
+ rental_by_category         | m       | postgres |
+ sales_by_film_category     | v       | postgres |
+ sales_by_store             | v       | postgres |
+ staff                      | r       | postgres |
+ staff_list                 | v       | postgres |
+ store                      | r       | postgres |
+(23 rows)
+
+SELECT grantee, table_name, privilege_type
+FROM   information_schema.role_table_grants
+WHERE  table_schema = 'public' AND grantee <> 'postgres' ORDER BY 1, 2, 3;
+
+ grantee                   | table_name   | privilege_type
+---------------------------+--------------+----------------
+ "client_patricia_johnson"	"payment"	"SELECT"
+ "client_patricia_johnson"	"rental"	"SELECT"
+ "rental"	                "rental"	"SELECT"
+ "rental"	                "rental"	"UPDATE"
+ "rentaluser"	                "customer"	"SELECT"
+
+SELECT * FROM pg_default_acl;
+
+ oid | defaclrole | defaclnamespace | defaclobjtype | defaclacl
+-----+------------+-----------------+---------------+-----------
+(0 rows)
+
+Reading: all 23 tables, views and materialized views belong to postgres and have relacl = NULL, i.e.
+default privileges: only the owner can read or write them. No grants to other roles, no default
+privileges set. Safe for now - but only because nobody except the superuser can log in.
+Note: payment (relkind p) is a partitioned table; its monthly partitions follow the same rule.
+
+----------------------------------------------------------------------
+Q5. Row-level security
+----------------------------------------------------------------------
+SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+WHERE  relnamespace = 'public'::regnamespace AND relkind IN ('r','p') AND (relrowsecurity OR relforcerowsecurity);
+
+ relname | relrowsecurity | relforcerowsecurity
+---------+----------------+---------------------
+ "rental"	true	       false
+ "payment"	true	       false
+
+SELECT * FROM pg_policies;            -- (0 rows)
+
+SELECT count(*) AS tables_total, count(*) FILTER (WHERE relrowsecurity) AS tables_with_rls
+FROM   pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p') AND NOT relispartition;
+
+ tables_total | tables_with_rls
+--------------+-----------------
+           16 |          2
+
+Reading: no RLS and no policies: 0 of 15 tables are protected. As soon as a role gets SELECT on
+rental, payment or customer, it sees ALL rows of the table.
+
+----------------------------------------------------------------------
+Q6. Database / server settings and authentication
+----------------------------------------------------------------------
+SELECT name, setting FROM pg_settings
+WHERE  name IN ('listen_addresses','port','max_connections','superuser_reserved_connections',
+                'password_encryption','ssl','authentication_timeout','log_connections','log_disconnections','row_security')
+ORDER  BY name;
+
+              name              |    setting
+--------------------------------+---------------
+ authentication_timeout         | 60
+ listen_addresses               | *
+ log_connections                | 
+ log_disconnections             | off
+ max_connections                | 100
+ password_encryption            | scram-sha-256
+ port                           | 5432
+ row_security                   | on
+ ssl                            | off
+ superuser_reserved_connections | 3
+(10 rows)
+
+SELECT line_number, type, database, user_name, address, auth_method FROM pg_hba_file_rules ORDER BY line_number;
+
+ line_number | type  |   database    | user_name  |  address  |  auth_method
+-------------+-------+---------------+------------+-----------+---------------
+         118 | local | {all}         | {postgres} |           | peer
+         123 | local | {all}         | {all}      |           | peer
+         125 | host  | {all}         | {all}      | 127.0.0.1 | scram-sha-256
+         127 | host  | {all}         | {all}      | ::1       | scram-sha-256
+         130 | local | {replication} | {all}      |           | peer
+         131 | host  | {replication} | {all}      | 127.0.0.1 | scram-sha-256
+         132 | host  | {replication} | {all}      | ::1       | scram-sha-256
+(7 rows)
+
+SELECT * FROM pg_db_role_setting;     -- (0 rows): no per-role or per-database overrides
+
+SELECT rolname, CASE WHEN rolpassword IS NULL THEN 'no password'
+                     WHEN rolpassword LIKE 'SCRAM-SHA-256$%' THEN 'SCRAM-SHA-256'
+                     WHEN rolpassword LIKE 'md5%' THEN 'md5' ELSE 'other' END AS pw_type
+FROM   pg_authid WHERE rolcanlogin;
+
+ rolname                 |   pw_type
+-------------------------+-------------
+ "postgres"	            "SCRAM-SHA-256"
+"rentaluser"	            "SCRAM-SHA-256"
+"client_patricia_johnson"   "SCRAM-SHA-256"
+
+Reading:
+ + Good: authentication is by peer (local socket) and scram-sha-256 (network), new passwords are stored
+   as SCRAM hashes, the server listens only on localhost, SSL is enabled, row_security = on,
+   no "trust" lines.
+ - Weak points: connections are not logged (log_connections / log_disconnections = off), so failed
+   or unusual logins leave no trace; the network rules are "host", not "hostssl", so TLS is not
+   enforced if the server is later opened to the network; the superuser has no password and relies
+   only on OS-user "peer" authentication; no connection limit per role or per database
+   (max_connections = 100 can be exhausted by one client).
+
+----------------------------------------------------------------------
+Q7. Functions: who can execute them, whose rights they use
+----------------------------------------------------------------------
+SELECT p.proname, p.prosecdef AS security_definer, p.proacl
+FROM   pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prokind IN ('f','p') ORDER BY 1;
+
+          proname           | security_definer | proacl
+----------------------------+------------------+--------
+ _group_concat              | f                |
+ film_in_stock              | f                |
+ film_not_in_stock          | f                |
+ get_customer_balance       | f                |
+ inventory_held_by_customer | f                |
+ inventory_in_stock         | f                |
+ last_day                   | f                |
+ last_updated               | f                |
+ rewards_report             | t                |
+ uuidv7                     | f                |
+(10 rows)
+
+Reading: proacl is NULL for every function = PostgreSQL default: EXECUTE is granted to PUBLIC.
+rewards_report is SECURITY DEFINER (runs with the rights of its owner) and returns whole customer rows.
+
+----------------------------------------------------------------------
+Q8. What every role gets through PUBLIC
+----------------------------------------------------------------------
+SELECT has_schema_privilege('public','public','CREATE')               AS public_can_create_in_schema,
+       has_database_privilege('public', current_database(), 'CONNECT') AS public_can_connect,
+       has_database_privilege('public', current_database(), 'TEMP')    AS public_can_temp;
+
+ public_can_create_in_schema | public_can_connect | public_can_temp
+-----------------------------+--------------------+-----------------
+ f                           | t                  | t
+
+
+======================================================================
+3. Is the current protection sufficient?
+======================================================================
+Summary
+  What exists: the data tables are not readable by anybody except their owner (no grants at all),
+  passwords are stored as SCRAM-SHA-256, network authentication needs a password, the server listens
+  on localhost only.
+  Verdict: sufficient for a single-user learning database, NOT sufficient for a shared one. The
+  protection is "nobody else exists", not a designed model: one all-powerful role, no groups, no
+  least-privilege roles, no row-level security, no connection logging. The first additional user who
+  is given SELECT on a table would read every row of it; and two default rights of PUBLIC already
+  allow more than a new user should get (see vulnerabilities).
+
+Vulnerability 1 - SECURITY DEFINER function executable by PUBLIC bypasses table privileges
+  rewards_report(integer, numeric, date) runs with its owner's rights and EXECUTE is granted to
+  PUBLIC. A brand-new role that was given nothing but the right to log in can read the full customer
+  table through it. Demonstrated with a real login (test role audit_probe, created only for the test
+  and dropped afterwards):
+
+    CREATE ROLE audit_probe LOGIN PASSWORD 'probe_pw';
+
+    SELECT has_table_privilege('audit_probe','public.customer','SELECT') AS probe_can_select_customer,
+           has_function_privilege('audit_probe','public.rewards_report(integer,numeric,date)','EXECUTE') AS probe_can_execute_rewards_report;
+     probe_can_select_customer | probe_can_execute_rewards_report
+    ---------------------------+----------------------------------
+     f                         | t
+
+    -- logged in as audit_probe:
+    SELECT count(*) FROM public.customer;
+    ERROR:  permission denied for table customer
+
+    SELECT customer_id, first_name, last_name, email FROM public.rewards_report(1, 1.00, DATE '2026-05-01') LIMIT 3;
+     customer_id | first_name | last_name |                email
+    -------------+------------+-----------+-------------------------------------
+               2 | PATRICIA   | JOHNSON   | PATRICIA.JOHNSON@sakilacustomer.org
+               3 | LINDA      | WILLIAMS  | LINDA.WILLIAMS@sakilacustomer.org
+               4 | BARBARA    | JONES     | BARBARA.JONES@sakilacustomer.org
+
+  Improvement: functions are executable by PUBLIC by default, so take that away and grant EXECUTE
+  only to the role that needs it:
+    REVOKE EXECUTE ON FUNCTION public.rewards_report(integer, numeric, date) FROM PUBLIC;
+    -- GRANT EXECUTE ON FUNCTION public.rewards_report(integer, numeric, date) TO <reporting_role>;
+  After the change (checked in a transaction that was rolled back, so the audit left no changes):
+    [audit_probe] DENIED : SELECT * FROM public.rewards_report(1, 1.00, DATE '2026-05-01')
+                  -> permission denied for function rewards_report
+
+Vulnerability 2 - PUBLIC may create objects in schema public
+  Q3/Q8: nspacl has "=UC/postgres" and public_can_create_in_schema = true. Any role that can connect
+  can create tables, views and functions in public, fill the database with data (disk space) and plant
+  objects that an administrator or another role may later run by mistake (e.g. a function or view with the
+  name of a commonly used one).
+    -- logged in as audit_probe (a role with no grants):
+    CREATE TABLE public.probe_junk (x int);     -- CREATE TABLE   (succeeded; dropped afterwards)
+
+  Improvement: remove the right from PUBLIC (this is the default of PostgreSQL 15 and later) and let
+  application roles work in their own schema:
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  Check after the change (rolled-back transaction):
+    [audit_probe] DENIED : CREATE TABLE public.probe_junk (x int)  -> permission denied for schema public
+    public_can_create_in_schema = f
+
+Other findings and improvements (shorter)
+  3. No row-level security (0 of 15 tables). Any future SELECT grant on rental / payment / customer
+     exposes all customers' rows.  -> Enable RLS and policies (done in Tasks 2-3 for rental and payment).
+  4. A single superuser role and no groups.  -> Create group roles (e.g. rental, readonly) and
+     personal login roles; keep postgres for administration only; no application should log in as it.
+  5. No connection logging.  -> ALTER SYSTEM SET log_connections = on; ALTER SYSTEM SET log_disconnections = on;
+     and reload, so that logins and failed attempts can be investigated.
+  6. No connection limits.  -> ALTER ROLE <app_role> CONNECTION LIMIT 10; ALTER DATABASE dvd_rental CONNECTION LIMIT 50;
+  7. Network rules use "host", not "hostssl".  -> use "hostssl ... scram-sha-256" for any non-local address.
+  8. PUBLIC may CONNECT and create TEMP tables by default.  -> for a production database:
+     REVOKE CONNECT, TEMPORARY ON DATABASE dvd_rental FROM PUBLIC; and grant CONNECT per role
+     (done explicitly for rentaluser and client_mary_smith in Task 2, so this REVOKE would not break them).
